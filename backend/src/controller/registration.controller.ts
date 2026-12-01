@@ -5,7 +5,7 @@ import { isDuplicatedKeyError } from "../type/db-errors";
 import emailService from "../service/email.service";
 import { adminNotificationService } from "../service/admin-notification.service";
 import { RegistrationStatus } from "../entity/registration.entity";
-import { storageService } from "../service/storage.service";
+import { isValidDid, storageService } from "../service/storage.service";
 import { uploadFiles } from "../middleware/storage.middleware";
 import { MailContext } from "../type/main-context";
 import { keycloakService } from "../service/keycloak.service";
@@ -14,6 +14,18 @@ import { configService } from "../service/config.service";
 import { AppError } from "../type/app-error";
 
 const router = Router()
+
+// Fields an applicant may set. Everything else (status, didGenerated, citizen, id,
+// filesPath, reason) is decided by the server.
+const APPLICANT_FIELDS = ['name', 'email', 'did', 'taxId', 'address', 'city', 'postCode', 'country'] as const;
+
+function applicantFields(body: any): Record<string, any> {
+    const out: Record<string, any> = {};
+    for (const k of APPLICANT_FIELDS) {
+        if (body?.[k] !== undefined) out[k] = body[k];
+    }
+    return out;
+}
 
 // Solicitud sin DID: persona de la ciudadania. No pasa por el TIR/TIL (el DID es el del
 // participante de ciudadania, ya registrado): se crea su usuario en el Keycloak de
@@ -58,7 +70,7 @@ async function submitCitizen(req: Request, res: Response, data: any) {
 
 router.post('/registrations/submit', uploadFiles('files', { maxCount: 5, allowedTypes: /pdf/ }), async (req, res) => {
     let filesPath, registration;
-    let { file, ...data } = req.body;
+    let data = applicantFields(req.body);
     try {
         logger.info(`Processing onboarding for: ${data.name}`);
 
@@ -70,6 +82,9 @@ router.post('/registrations/submit', uploadFiles('files', { maxCount: 5, allowed
         if (!data.did && configService.get().citizen.enabled) {
             return await submitCitizen(req, res, data);
         }
+        if (data.did && !isValidDid(data.did)) {
+            return res.status(400).json({ error: 'Invalid DID' });
+        }
         if (!data.did) {
             if (!keycloakService.config.didCreationEnabled) {
                 return res.status(400).json({ error: 'DID is required' })
@@ -78,9 +93,11 @@ router.post('/registrations/submit', uploadFiles('files', { maxCount: 5, allowed
             data.did = did;
             data.didGenerated = true;
         }
-        filesPath = storageService.getFilesPath(data.did);
-        registration = await registrationRepository.save({ ...data, filesPath });
+        const targetPath = storageService.getFilesPath(data.did);
+        registration = await registrationRepository.save({ ...data, filesPath: targetPath });
 
+        // Only a folder this request wrote is removed on failure: a duplicate DID
+        // must not delete the first applicant's documents.
         if (uploadedFiles && uploadedFiles.length != 0) {
             filesPath = await storageService.saveFiles(data.did, uploadedFiles)
         }
@@ -138,10 +155,13 @@ router.get('/registrations/submit/:id', async (req, res) => {
 })
 router.put('/registrations/submit/:id', uploadFiles('files', { maxCount: 5, allowedTypes: /pdf/ }), async (req, res) => {
     const id = req.params.id as string;
-    const data = req.body as RegistrationUpdate;
+    const data = applicantFields(req.body) as RegistrationUpdate;
     const uploadedFiles = req.files as Express.Multer.File[];
     if (!data || !uploadedFiles) {
         return res.status(400).send({ error: 'Email, DID or file field is required' })
+    }
+    if (data.did && !isValidDid(data.did)) {
+        return res.status(400).send({ error: 'Invalid DID' })
     }
     const allowedStatus = [RegistrationStatus.ACTION_REQUIRED, RegistrationStatus.SUBMITTED]
     const queryRunner = registrationRepository.transaction();

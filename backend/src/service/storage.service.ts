@@ -4,9 +4,22 @@ import { FileMetadata } from '../type/file-metadata';
 import { configService } from './config.service';
 import { writeFile, mkdir, rm, rename } from 'fs/promises';
 import { logger } from './logger';
+import { AppError } from '../type/app-error';
 
 const storageConfig = configService.get().server.storage;
 const filesRoot = path.join(process.cwd(), storageConfig.destFolder);
+const onboardingRoot = resolve(filesRoot, 'onboarding');
+
+// The DID names the applicant's upload folder, so it must never carry path syntax.
+const DID_PATTERN = /^did:[a-z0-9]+:[A-Za-z0-9._:%-]+$/;
+
+export function isValidDid(did: unknown): did is string {
+    return typeof did === 'string' && did.length <= 255 && DID_PATTERN.test(did) && !did.includes('..');
+}
+
+function insideOnboardingRoot(p: string): boolean {
+    return p.startsWith(onboardingRoot + path.sep);
+}
 
 export class StorageService {
 
@@ -58,7 +71,14 @@ export class StorageService {
         }
     }
     getFilesPath(did: string): string {
-        return resolve(path.join(filesRoot, 'onboarding', did));
+        if (!isValidDid(did)) {
+            throw new AppError(`Invalid DID '${String(did).slice(0, 80)}'`, 400);
+        }
+        const p = resolve(onboardingRoot, did);
+        if (!insideOnboardingRoot(p)) {
+            throw new AppError('Invalid DID', 400);
+        }
+        return p;
     }
 
     async saveFiles(did: string, files: Express.Multer.File[]): Promise<string> {
@@ -68,7 +88,7 @@ export class StorageService {
         const paths: string[] = [];
 
         for (const file of files) {
-            const fileName = `${Date.now()}-${file.originalname}`;
+            const fileName = `${Date.now()}-${path.basename(file.originalname)}`;
             const filePath = path.join(targetDir, fileName);
             await writeFile(filePath, file.buffer);
             paths.push(filePath);
@@ -94,6 +114,10 @@ export class StorageService {
         try {
 
             const absolutePath = resolve(process.cwd(), folderPath);
+            if (!insideOnboardingRoot(absolutePath)) {
+                logger.warn(`Refusing to remove folder outside the uploads root: ${folderPath}`);
+                return false;
+            }
 
             await rm(absolutePath, {
                 recursive: true,
